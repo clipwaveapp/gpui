@@ -34,6 +34,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          BASE_SHA=$(git rev-parse HEAD)
           git remote add upstream https://github.com/sonorahq/gpui.git || \
             git remote set-url upstream https://github.com/sonorahq/gpui.git
 
@@ -59,6 +60,16 @@ jobs:
             fi
             exit 1
           fi
+
+          # GITHUB_TOKEN cannot update workflow files. Keep ClipWave's own
+          # workflow directory instead of inheriting upstream CI workflows.
+          git checkout "$BASE_SHA" -- .github/workflows
+          while IFS= read -r workflow_file; do
+            if ! git cat-file -e "$BASE_SHA:$workflow_file" 2>/dev/null; then
+              git rm -f "$workflow_file"
+            fi
+          done < <(git ls-tree -r --name-only HEAD -- .github/workflows)
+          git commit --amend --no-edit
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
 
