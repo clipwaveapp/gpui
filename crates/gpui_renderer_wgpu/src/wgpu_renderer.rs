@@ -7016,8 +7016,8 @@ mod tests {
     #[test]
     fn coarse_backdrops_blur_a_level_shallower_and_look_alike() -> anyhow::Result<()> {
         const SIGMA: f32 = 24.;
-        // High-contrast stripes under the glass differ by 7/255 at most, where Sonora's glass
-        // over real rows differs by 2/255.
+        // High-contrast stripes under the glass differ by 7/255 at most, where the reference
+        // glass over real rows differs by 2/255.
         let size = device_size(240, 200);
         let bar = Bounds {
             origin: point(ScaledPixels(0.), ScaledPixels(120.)),

@@ -22,7 +22,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-repository = "https://github.com/sonorahq/gpui"
+repository = "https://github.com/clipwaveapp/gpui"
 
 [workspace.dependencies]
 bench_metrics = { path = "crates/bench_metrics" , package = "gpui_bench_metrics", version = "=0.3.0" }
