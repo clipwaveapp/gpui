@@ -46,10 +46,7 @@ jobs:
             exit 0
           fi
 
-          # Keep ClipWave's fork metadata when an upstream edit collides with
-          # our small fork-only commit; normal upstream changes merge cleanly.
-          if ! git merge --no-edit -X ours upstream/master; then
-            git merge --abort 2>/dev/null || true
+          report_conflict() {
             BODY=$(printf 'Automatic sync with `sonorahq/gpui` failed because the merge needs manual conflict resolution.\n\nRun the sync locally or resolve conflicts and push to `main`.\n\nUpstream ref: `%s`' "$(git rev-parse upstream/master)")
             EXISTING=$(gh issue list --state open --limit 1 \
               --search '"Upstream GPUI sync conflict" in:title' --json number --jq '.[0].number // empty')
@@ -59,6 +56,35 @@ jobs:
               gh issue create --title "Upstream GPUI sync conflict" --body "$BODY"
             fi
             exit 1
+          }
+
+          # Upstream occasionally edits workspace metadata in Cargo.toml.
+          # Take upstream's copy and reapply ClipWave branding so fields such
+          # as workspace.package.homepage stay present for child crates.
+          if ! git merge --no-edit upstream/master; then
+            if git diff --name-only --diff-filter=U | grep -qx 'Cargo.toml'; then
+              git checkout --theirs -- Cargo.toml
+              sed -i \
+                -e 's#https://github.com/sonorahq/gpui#https://github.com/clipwaveapp/gpui#g' \
+                -e 's#https://sonorahq.com/gpui#https://clipwave.site#g' \
+                -e 's#https://gpui.rs#https://clipwave.site#g' \
+                Cargo.toml
+              git add Cargo.toml
+            fi
+
+            while IFS= read -r conflicted; do
+              if git cat-file -e ":2:$conflicted" 2>/dev/null; then
+                git checkout --ours -- "$conflicted"
+                git add "$conflicted"
+              else
+                git rm -f "$conflicted"
+              fi
+            done < <(git diff --name-only --diff-filter=U)
+
+            if [ -n "$(git diff --name-only --diff-filter=U)" ]; then
+              report_conflict
+            fi
+            git commit --no-edit || report_conflict
           fi
 
           # GITHUB_TOKEN cannot update workflow files. Keep ClipWave's own
