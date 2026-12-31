@@ -73,7 +73,8 @@ use crate::{
     Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
     GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
     PlatformInput, Point, Priority, RenderGlyphParams, RenderImageParams, RenderSvgParams, Scene,
-    ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window, point, px, size,
+    ShaderId, ShaderPreparation, ShapedGlyph, ShapedRun, SharedString, Size, Task, TileId, Window,
+    point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1486,6 +1487,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         draw_start.map(|start| (start, Instant::now()))
     }
     fn schedule_frame(&self) {}
+    /// Has the tick under way end on the display's next frame even though it draws nothing. Only
+    /// a platform that hears of the display's frames through its own commits needs it.
+    fn skip_frame(&self) {}
     /// Whether presenting an unchanged frame keeps the display at its full refresh rate, so the
     /// window goes on presenting for a moment after high-rate input. A compositor that only
     /// repaints for new content gains nothing from it.
@@ -1501,6 +1505,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// targets. The window calls this once it has gone a while without presenting, since a
     /// renderer only notices idle targets in the middle of a frame.
     fn release_idle_gpu_memory(&self) {}
+    /// The work that compiles `shader` for this window's renderer ahead of the first frame that
+    /// draws it, to be run on a background thread. `None` when the renderer has it already or can
+    /// only compile while it draws.
+    fn prepare_shader(&self, _shader: ShaderId) -> Option<ShaderPreparation> {
+        None
+    }
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;
@@ -2240,6 +2250,8 @@ impl AtlasInvalidationFlag {
 pub struct AtlasState<Backend> {
     tiles_by_key: FxHashMap<AtlasKey, AtlasEntry>,
     glyphs_invalidated: AtlasInvalidationFlag,
+    /// The stamp of the tile inserted last.
+    last_stamp: u32,
     pub backend: Backend,
 }
 
@@ -2248,6 +2260,7 @@ impl<Backend> AtlasState<Backend> {
         Self {
             tiles_by_key: FxHashMap::default(),
             glyphs_invalidated: AtlasInvalidationFlag::default(),
+            last_stamp: 0,
             backend,
         }
     }
@@ -2310,9 +2323,11 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
+                let mut tile =
                     self.backend
                         .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
+                self.last_stamp = self.last_stamp.wrapping_add(1);
+                tile.stamp = self.last_stamp;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
@@ -2401,7 +2416,7 @@ impl AtlasBackend for HeadlessAtlasBackend {
         Ok(AtlasTile {
             texture_id,
             tile_id: TileId(tile_id),
-            padding: 0,
+            stamp: 0,
             bounds: Bounds {
                 origin: Point::default(),
                 size,
@@ -3923,7 +3938,7 @@ mod atlas_tests {
             Ok(AtlasTile {
                 texture_id: AtlasTextureId { index: 0, kind },
                 tile_id: TileId(self.insert_calls),
-                padding: 0,
+                stamp: 0,
                 bounds: Bounds {
                     origin: Point::default(),
                     size,

@@ -2,7 +2,7 @@
 //!
 //! Each cached view, each deferred draw, and the window root owns a [`FrameRecord`]
 //! stored in a [`SlotMap`]. Hot per-view lanes (`hitboxes`, `mouse_listeners`,
-//! `paint_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
+//! `painted_operations`, `dispatch_nodes`, `element_states`, `layout_scopes`) live directly
 //! on [`FrameRecord`]; rare lanes (`tooltip_requests`, `deferred_draws`, `input_handlers`,
 //! `cursor_styles`, `tab_stops`, `painted_images`, `window_control_hitboxes`,
 //! `native_view_hitboxes`, `debug_bounds`) live in [`SparseSecondaryMap`]s so empty views
@@ -11,25 +11,28 @@
 use super::{
     AnyMouseListener, CursorStyleRequest, Hitbox, HitboxId, ImageTileKey, PlatformInputHandler,
     TooltipRequest,
+    heard::Heard,
     tab_stop::{TabStopMap, TabStopOperation},
 };
 #[cfg(any(test, all(debug_assertions, feature = "test-support")))]
-use crate::{Bounds, Pixels};
+use crate::Pixels;
 use crate::{
-    MonochromeSprite, NativeViewId, Scene, SharedString, WindowControlArea,
+    Bounds, MonochromeSprite, NativeViewId, Point, ScaledPixels, Scene, SharedString,
+    WindowControlArea,
     element::PathHash,
     key_dispatch::DispatchNodeId,
-    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation},
+    scene::{OpenLayer, PaintOperation, Primitive, SpriteAnimation, run::Painted, slots::SlotId},
+    spares::Spares,
 };
 use gpui_util::collections::{FxBuildHasher, FxHashSet};
-use slotmap::{SlotMap, SparseSecondaryMap, new_key_type};
+use slotmap::{Key as _, SlotMap, SparseSecondaryMap, new_key_type};
 
 mod splice;
 pub(super) use splice::Cursor;
 
 pub(super) type SparseMap<V> = SparseSecondaryMap<FrameRecordId, V, FxBuildHasher>;
 use smallvec::SmallVec;
-use std::{cell::Cell, mem, ops::ControlFlow, rc::Rc};
+use std::{any::TypeId, cell::Cell, mem, ops::ControlFlow, rc::Rc};
 
 new_key_type! {
     /// Generational identifier for a [`FrameRecord`] within a [`FrameRecords`] store.
@@ -74,6 +77,11 @@ impl<T> CheckoutSlot<T> {
     pub(crate) fn set(&mut self, value: T) {
         *self = Self::Present(value);
     }
+}
+
+/// The name of the slot the paint of the record `id` stands in.
+fn slot_id(id: FrameRecordId) -> SlotId {
+    SlotId(id.data().as_ffi())
 }
 
 /// A child record nested during prepaint or paint, storing its insertion offset into
@@ -123,8 +131,13 @@ pub(crate) struct OuterGroupBinding {
 pub(crate) struct FrameRecord {
     pub(crate) hitboxes: Vec<Hitbox>,
     pub(crate) mouse_listeners: Vec<AnyMouseListener>,
+    /// The events `mouse_listeners` hear.
+    heard: Heard,
     /// Primitives, layers, and [`PaintOperation::Child`] markers in exact paint order.
-    pub(crate) paint_operations: Vec<PaintOperation<FrameRecordId>>,
+    pub(crate) painted_operations: Painted<FrameRecordId>,
+    /// Where the record may come to paint, once it was drawn again on its own. The scene then
+    /// keeps its paint apart from the rest.
+    room: Option<Bounds<ScaledPixels>>,
     pub(crate) dispatch_nodes: Vec<DispatchNodeId>,
     pub(crate) element_states: Vec<ElementStateId>,
     pub(crate) layout_scopes: Vec<PathHash>,
@@ -136,6 +149,22 @@ pub(crate) struct FrameRecord {
     painted: bool,
     /// True if this record or a descendant holds an [`OuterGroupBinding`].
     has_outer_groups: bool,
+}
+
+impl FrameRecord {
+    /// Drops what painting the record left in it, but for its `paint_children`, and gives its
+    /// buffers to the spares.
+    fn clear_paint(
+        &mut self,
+        operations: &mut Spares<PaintOperation<FrameRecordId>>,
+        listeners: &mut Spares<AnyMouseListener>,
+    ) {
+        self.painted = false;
+        self.has_outer_groups = false;
+        self.heard = Heard::default();
+        operations.give(mem::take(self.painted_operations.edit()));
+        listeners.give(mem::take(&mut self.mouse_listeners));
+    }
 }
 
 /// Snapshot of the current record's prepaint progress for [`super::Window::transact`] rollback.
@@ -161,6 +190,8 @@ pub(crate) struct FrameRecords {
     pub(super) records: SlotMap<FrameRecordId, FrameRecord>,
     root_pool: Option<FrameRecord>,
     record_pool: Vec<FrameRecord>,
+    spare_operations: Spares<PaintOperation<FrameRecordId>>,
+    spare_listeners: Spares<AnyMouseListener>,
     root: FrameRecordId,
     current: FrameRecordId,
     open: SmallVec<[FrameRecordId; 16]>,
@@ -202,6 +233,8 @@ impl Default for FrameRecords {
             records,
             root_pool: None,
             record_pool: Vec::new(),
+            spare_operations: Spares::default(),
+            spare_listeners: Spares::default(),
             root,
             current: root,
             open: SmallVec::new(),
@@ -491,6 +524,16 @@ impl FrameRecords {
             }
             self.remove_record_single(id, id == prev_root, freed, true);
         }
+        self.spare_operations.trim();
+        self.spare_listeners.trim();
+    }
+
+    /// Frees the records and buffers kept for the next frames to fill.
+    pub(super) fn compact(&mut self) {
+        self.root_pool = None;
+        self.record_pool = Vec::new();
+        self.spare_operations.clear();
+        self.spare_listeners.clear();
     }
 
     fn clear_paint_sparse_lanes(&mut self, id: FrameRecordId) {
@@ -522,10 +565,7 @@ impl FrameRecords {
         let Some(record) = self.records.get_mut(id) else {
             return;
         };
-        record.painted = false;
-        record.has_outer_groups = false;
-        record.mouse_listeners.clear();
-        record.paint_operations.clear();
+        record.clear_paint(&mut self.spare_operations, &mut self.spare_listeners);
         freed
             .cleared_paint_dispatch_nodes
             .extend(record.dispatch_nodes.iter().copied());
@@ -539,20 +579,18 @@ impl FrameRecords {
     }
 
     fn recycle(&mut self, mut record: FrameRecord, is_root: bool) {
+        record.clear_paint(&mut self.spare_operations, &mut self.spare_listeners);
         if !is_root && self.record_pool.len() >= MAX_RECORD_POOL {
             return;
         }
         record.hitboxes.clear();
-        record.mouse_listeners.clear();
-        record.paint_operations.clear();
+        record.room = None;
         record.dispatch_nodes.clear();
         record.element_states.clear();
         record.layout_scopes.clear();
         record.prepaint_children.clear();
         record.paint_children.clear();
         record.parent = None;
-        record.painted = false;
-        record.has_outer_groups = false;
         if is_root {
             self.root_pool = Some(record);
         } else {
@@ -641,6 +679,21 @@ impl FrameRecords {
         id
     }
 
+    /// Gives `id`, not painted yet, buffers for as much as `was` holds, the record it redraws.
+    pub(crate) fn expect_like(&mut self, id: FrameRecordId, was: FrameRecordId) {
+        let Some(was) = self.records.get(was) else {
+            return;
+        };
+        let (operations, listeners) = (was.painted_operations.len(), was.mouse_listeners.len());
+        let record = &mut self.records[id];
+        debug_assert!(
+            !record.painted,
+            "the buffers of a painted record hold what it drew"
+        );
+        *record.painted_operations.edit() = self.spare_operations.sized(operations);
+        record.mouse_listeners = self.spare_listeners.sized(listeners);
+    }
+
     pub(crate) fn end_record(&mut self) {
         if let Some(parent) = self.open.pop() {
             self.current = parent;
@@ -711,7 +764,8 @@ impl FrameRecords {
             {
                 layer.invalidate();
             }
-            parent.paint_operations.push(PaintOperation::Child(id));
+            self.spare_operations
+                .push(parent.painted_operations.edit(), PaintOperation::Child(id));
         }
     }
 
@@ -790,6 +844,14 @@ impl FrameRecords {
         Self::sparse_entry(&mut self.debug_bounds, self.current).push((selector, bounds));
     }
 
+    #[inline]
+    fn record_operation(&mut self, operation: PaintOperation<FrameRecordId>) {
+        self.spare_operations.push(
+            self.records[self.current].painted_operations.edit(),
+            operation,
+        );
+    }
+
     pub(crate) fn push_layer(&mut self) {
         let current = self.current;
         if let Some((record_id, outer)) = self.open_layers.last_mut()
@@ -797,9 +859,9 @@ impl FrameRecords {
         {
             outer.invalidate();
         }
-        let ops = &mut self.records[current].paint_operations;
+        let ops = self.records[current].painted_operations.edit();
         let start_ix = ops.len();
-        ops.push(PaintOperation::StartLayer);
+        self.spare_operations.push(ops, PaintOperation::StartLayer);
         self.open_layers.push((current, OpenLayer::new(start_ix)));
     }
 
@@ -808,12 +870,10 @@ impl FrameRecords {
         if let Some((record_id, layer)) = self.open_layers.pop() {
             debug_assert_eq!(record_id, current);
             if record_id == current {
-                layer.finish(&mut self.records[current].paint_operations);
+                layer.finish(self.records[current].painted_operations.edit());
             }
         }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::EndLayer);
+        self.record_operation(PaintOperation::EndLayer);
     }
 
     pub(crate) fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -828,9 +888,7 @@ impl FrameRecords {
         {
             layer.record_primitive(&primitive, clipped_bounds);
         }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::Primitive(primitive));
+        self.record_operation(PaintOperation::Primitive(primitive));
     }
 
     /// Records an operation that is no primitive, such as a filtered layer that opens.
@@ -841,7 +899,7 @@ impl FrameRecords {
         {
             layer.invalidate();
         }
-        self.records[current].paint_operations.push(operation);
+        self.record_operation(operation);
     }
 
     pub(super) fn has_open_layer(&self) -> bool {
@@ -861,9 +919,9 @@ impl FrameRecords {
         {
             layer.invalidate();
         }
-        self.records[current]
-            .paint_operations
-            .push(PaintOperation::AnimatedSprite(sprite, animation));
+        self.record_operation(PaintOperation::AnimatedSprite(Box::new((
+            sprite, animation,
+        ))));
     }
 
     // --- Transaction checkpoint & rollback ---
@@ -980,15 +1038,68 @@ impl FrameRecords {
 
     // --- Flattening & tree queries ---
 
-    /// Streams `id`'s recorded paint operations (and nested cached children) into `scene`.
+    /// Streams `id`'s recorded paint operations (and nested cached children) into `scene`, in a
+    /// slot of their own for a record that was drawn on its own.
     pub(crate) fn flatten_record(&self, id: FrameRecordId, scene: &mut Scene) {
         let Some(record) = self.records.get(id) else {
             return;
         };
+        let slot = record
+            .room
+            .and_then(|room| scene.open_slot(slot_id(id), room));
+        self.flatten_contents(id, record, scene);
+        if let Some(slot) = slot {
+            scene.close_slot(slot);
+        }
+    }
+
+    /// [`Self::flatten_record`] for a record at the top of the scene, which always has a slot. A
+    /// later frame's record takes its place there when it paints nowhere else.
+    pub(super) fn flatten_root(&self, id: FrameRecordId, scene: &mut Scene) {
+        let Some(record) = self.records.get(id) else {
+            return;
+        };
+        let slot = scene.open_slot(slot_id(id), record.room.unwrap_or_default());
+        self.flatten_contents(id, record, scene);
+        if let Some(slot) = slot {
+            scene.close_slot(slot);
+        }
+    }
+
+    /// Lets the record `id`, drawn on its own, be painted again on its own anywhere in `room`.
+    pub(super) fn give_room(&mut self, id: FrameRecordId, room: Bounds<ScaledPixels>) {
+        if let Some(record) = self.records.get_mut(id) {
+            record.room = Some(room);
+        }
+    }
+
+    /// Paints `new` into the slot `old` has in `scene`, and answers whether it could.
+    pub(super) fn repaint_slot(
+        &self,
+        old: FrameRecordId,
+        new: FrameRecordId,
+        scene: &mut Scene,
+    ) -> bool {
+        self.records.get(new).is_some_and(|record| {
+            scene.repaint_slot(slot_id(old), slot_id(new), |scene| {
+                self.flatten_contents(new, record, scene)
+            })
+        })
+    }
+
+    fn flatten_contents(&self, id: FrameRecordId, record: &FrameRecord, scene: &mut Scene) {
         let mut paint_child = |scene: &mut Scene, child| self.flatten_record(child, scene);
-        match self.shift(id) {
-            Some(shift) => scene.replay_shifted(&record.paint_operations, shift, &mut paint_child),
-            None => scene.replay_operations(&record.paint_operations, &mut paint_child),
+        let shift = self.shift(id);
+        let moved = shift.is_some_and(|shift| shift.device != Point::default());
+        if let Some(run) = record.painted_operations.run(moved)
+            && scene.replay_run(&record.painted_operations, run, shift)
+        {
+            return;
+        }
+        let operations = &record.painted_operations;
+        match shift {
+            Some(shift) => scene.replay_shifted(operations, shift, &mut paint_child),
+            None => scene.replay_operations(operations, &mut paint_child),
         }
     }
 
@@ -1310,15 +1421,28 @@ impl FrameRecords {
         }
     }
 
+    /// Adds a listener to the current record that hears `event`.
+    pub(crate) fn push_mouse_listener(&mut self, event: TypeId, listener: AnyMouseListener) {
+        let record = &mut self.records[self.current];
+        self.spare_listeners
+            .push(&mut record.mouse_listeners, listener);
+        record.heard.add(Heard::event(event));
+    }
+
     /// Takes the mouse listeners of `id` and its paint child count so listeners can run with
     /// mutable access to [`super::Window`], then put back via [`Self::restore_mouse_listeners`].
+    /// The listeners stay where they are, and none come back, when no one of them hears `events`.
     pub(crate) fn take_mouse_listeners(
         &mut self,
         id: FrameRecordId,
+        events: Heard,
     ) -> Option<(Vec<AnyMouseListener>, usize)> {
         let record = self.records.get_mut(id)?;
-        let child_count = record.paint_children.len();
-        Some((mem::take(&mut record.mouse_listeners), child_count))
+        let listeners = match record.heard.any_of(events) {
+            true => mem::take(&mut record.mouse_listeners),
+            false => Vec::new(),
+        };
+        Some((listeners, record.paint_children.len()))
     }
 
     pub(crate) fn paint_child(&self, id: FrameRecordId, index: usize) -> Option<Child> {
@@ -1330,7 +1454,9 @@ impl FrameRecords {
         id: FrameRecordId,
         listeners: Vec<AnyMouseListener>,
     ) {
-        if let Some(record) = self.records.get_mut(id) {
+        if let Some(record) = self.records.get_mut(id)
+            && !listeners.is_empty()
+        {
             record.mouse_listeners = listeners;
         }
     }

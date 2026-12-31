@@ -8,7 +8,7 @@ use super::{
     replay::{CachedViewOptions, Stand},
     *,
 };
-use crate::view::render_view;
+use crate::{key_dispatch::DispatchTree, view::render_view};
 
 /// The islands the window holds, and what is under way with them.
 #[derive(Default)]
@@ -25,6 +25,8 @@ struct Island {
     view: AnyView,
     record: FrameRecordId,
     bounds: Bounds<Pixels>,
+    /// Whether what it draws can be replayed moved, which takes recording it for that.
+    movable: bool,
     stand: Stand,
     prepaint: Rc<DrawContext>,
     /// `None` until the island has painted.
@@ -157,6 +159,11 @@ impl Islands {
             .any(|island| island.prepaint.dispatch_node == Some(node))
     }
 
+    /// Whether the view drawn at `node` is an island or nested in one.
+    pub(super) fn hold(&self, node: DispatchNodeId, tree: &DispatchTree) -> bool {
+        tree.ancestors(node).any(|node| self.stand_at(node))
+    }
+
     /// Forgets the islands the frame left out and what it prepainted without painting.
     pub(super) fn finish_frame(&mut self, records: &FrameRecords) {
         self.pending.clear();
@@ -204,6 +211,7 @@ impl Window {
             view: view.clone(),
             record,
             bounds,
+            movable: options.movable,
             stand: Stand::Place(place),
             prepaint: Rc::new(DrawContext::capture(self)),
             paint: None,
@@ -286,6 +294,7 @@ impl Window {
             let options = CachedViewOptions {
                 stand: island.stand.clone(),
                 island: Some(view.clone()),
+                movable: island.movable,
                 ..CachedViewOptions::default()
             };
             let had_focus = self.focus.filter(|&focus| {
@@ -347,7 +356,8 @@ impl Window {
                 self.islands.pending.push(Pending { id, old, element });
                 continue;
             }
-            let view = island.view.entity_id();
+            let (view, bounds) = (island.view.entity_id(), island.bounds);
+            let movable = island.movable;
             let (Some(context), Some(parent)) = (
                 island.paint.clone(),
                 self.rendered_frame.records.parent(new),
@@ -356,10 +366,11 @@ impl Window {
             };
             let saved = context.enter(parent, self);
             let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
-                self.paint_view(view, true, false, Some(&id), &mut Some(element), cx)
+                self.paint_view(view, true, movable, Some(&id), &mut Some(element), cx)
             });
             self.rendered_frame.records.splice_paint(old);
             saved.restore(self);
+            self.note_redrawn(old, new, bounds);
             if let Some(island) = self.islands.drawn.get_mut(&id) {
                 island.accessed_entities.extend(accessed_entities);
             }
@@ -382,6 +393,7 @@ impl Window {
         let contained = !nodes.is_empty() && nodes.iter().all(|&node| self.islands.stand_at(node));
         if contained {
             self.dirty_views.insert(view);
+            self.asked.add(view);
         }
         contained
     }

@@ -39,9 +39,9 @@ use gpui::{
     AnyWindowHandle, Bounds, Capslock, Corners, Decorations, DevicePixels, ExternalDragPayload,
     FrameRequestSource, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, Size, Tiling, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowKind,
-    WindowParams, WindowVisibility,
+    PromptLevel, RequestFrameOptions, ResizeEdge, Scene, ShaderId, ShaderPreparation, Size, Tiling,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowKind, WindowParams, WindowVisibility,
     layer_shell::{Anchor, LayerShellNotSupportedError},
     popup::PopupOptions,
     px, size,
@@ -141,6 +141,8 @@ pub(super) struct WaylandWindowState {
     /// Set from a commit that asked for a frame callback until that callback fires. A frame
     /// drawn in that interval is held and presented on the callback.
     awaiting_frame_callback: bool,
+    /// Set by a tick that wants the display's next frame even though it draws nothing.
+    skip_frame: bool,
     last_present_timing: Option<(Instant, Instant)>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
@@ -701,6 +703,7 @@ impl WaylandWindowState {
             presentation: PresentationState::Unpresented,
             pending_frame_callback: None,
             awaiting_frame_callback: false,
+            skip_frame: false,
             last_present_timing: None,
             in_progress_window_controls: None,
             window_controls: WindowControls::default(),
@@ -1029,6 +1032,7 @@ impl WaylandWindowStatePtr {
         drop(callbacks);
 
         self.finish_present();
+        self.commit_skipped_frame();
 
         // A commit in this tick, or before it, guarantees the callback that drives the next one.
         // Demand left over from a tick that drew nothing waits for it, since an immediate tick
@@ -1053,6 +1057,25 @@ impl WaylandWindowStatePtr {
         if let Some(renderer) = self.state.borrow_mut().renderer.as_mut() {
             renderer.finish_present();
         }
+    }
+
+    /// Asks for the callback of the display's next frame with a commit that changes nothing, when
+    /// the tick wanted one and drew no frame that brings it.
+    fn commit_skipped_frame(&self) {
+        let mut state = self.state.borrow_mut();
+        let skipped = std::mem::take(&mut state.skip_frame);
+        if !skipped
+            || state.awaiting_frame_callback
+            || self.frame_loop.get() != FrameLoop::RescheduleRequested
+        {
+            return;
+        }
+        if state.pending_frame_callback.is_none() {
+            let callback = state.surface.frame(&state.globals.qh, state.surface.id());
+            state.pending_frame_callback = Some(callback);
+        }
+        state.surface.commit();
+        state.awaiting_frame_callback = true;
     }
 
     fn complete_frame(&self) {
@@ -2223,6 +2246,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.schedule_frame();
     }
 
+    fn skip_frame(&self) {
+        self.borrow_mut().skip_frame = true;
+    }
+
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         use anyhow::Context as _;
@@ -2248,6 +2275,10 @@ impl PlatformWindow for WaylandWindow {
         if let Some(renderer) = self.borrow_mut().renderer.as_mut() {
             renderer.release_idle_targets();
         }
+    }
+
+    fn prepare_shader(&self, shader: ShaderId) -> Option<ShaderPreparation> {
+        self.borrow_mut().renderer.as_mut()?.prepare_shader(shader)
     }
 
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas> {

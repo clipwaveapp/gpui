@@ -25,6 +25,9 @@ pub(super) struct Backdrops {
     past_edges: PastEdges,
     /// How many more frames a wider overscan than needed is kept.
     hold_frames: u8,
+    /// Whether backdrops blur only what the window shows, see
+    /// [`Window::keep_backdrops_within_edges`].
+    within_edges: bool,
     /// Until when backdrops may blur a level shallower, see [`Window::coarsen_backdrops`].
     coarse_until: Option<Instant>,
 }
@@ -62,7 +65,8 @@ impl Window {
     /// Lets the frames drawn over the next `hold` blur backdrops a level shallower, which costs
     /// fewer passes and cannot be seen while the content under them moves. Call it on every
     /// frame that moves such content. Once the hold ends the window draws again, so it comes to
-    /// rest with the full blur. Only the wgpu renderer has the shallower blur.
+    /// rest with the full blur, and cached views that did not change are not rendered for it.
+    /// Only the wgpu renderer has the shallower blur.
     pub fn coarsen_backdrops(&mut self, hold: Duration, cx: &mut App) {
         let settling = self.backdrops.coarse_until.is_some();
         self.backdrops.coarse_until = Some(Instant::now() + hold);
@@ -83,7 +87,7 @@ impl Window {
                         });
                     if left.is_zero() {
                         window.backdrops.coarse_until = None;
-                        window.refresh();
+                        window.dirty_window();
                     }
                     left
                 }) else {
@@ -96,6 +100,16 @@ impl Window {
             }
         })
         .detach();
+    }
+
+    /// Whether backdrops blur only what the window shows. A blur near the right or the bottom edge
+    /// otherwise reads what is drawn past it, which suits content that goes on there. Content that
+    /// ends with the window leaves nothing to read, so its blurs darken towards those edges. Kept
+    /// within them, a blur repeats the edge instead, as it always does at the left and the top.
+    ///
+    /// Call this while rendering. It holds from the next frame until it is set again.
+    pub fn keep_backdrops_within_edges(&mut self, within: bool) {
+        self.backdrops.within_edges = within;
     }
 
     /// The window in device pixels, without the overscan past its right and bottom edges.
@@ -223,7 +237,7 @@ impl Window {
         } else if needed == current {
             self.backdrops.hold_frames = OVERSCAN_HOLD;
             current
-        } else if self.backdrops.hold_frames > 0 {
+        } else if self.backdrops.hold_frames > 0 && !self.backdrops.within_edges {
             self.backdrops.hold_frames -= 1;
             current
         } else {
@@ -238,6 +252,9 @@ impl Window {
     /// How far past the right and bottom edges a scene's backdrops read, in device pixels,
     /// rounded up to [`OVERSCAN_STEP`] and capped at [`OVERSCAN_MOST`].
     fn required_backdrop_overscan(&self, scene: &Scene) -> Size<DevicePixels> {
+        if self.backdrops.within_edges {
+            return Size::default();
+        }
         let scale = self.scale_factor();
         let width = (self.viewport_size.width.0 * scale).round();
         let height = (self.viewport_size.height.0 * scale).round();
@@ -451,6 +468,18 @@ impl Window {
         });
     }
 
+    /// Compiles `shaders` for this window in the background. Without this the first frame that
+    /// paints a shader compiles it, which can hold the window up for a tenth of a second.
+    pub fn prepare_shaders(&self, shaders: &[Shader], cx: &App) {
+        for shader in shaders {
+            if let Some(work) = self.platform_window.prepare_shader(shader.id()) {
+                cx.background_executor()
+                    .spawn(async move { work() })
+                    .detach();
+            }
+        }
+    }
+
     /// Paints a custom shader over a rounded rectangle at the current stacking context. The
     /// shader's colour is clipped to the corners, antialiased at the edge and faded by the
     /// element's opacity. Radii larger than half the shorter side are clamped to it.
@@ -495,22 +524,32 @@ impl Window {
         self.settle_backdrop_overscan();
     }
 
-    pub(super) fn set_scene_backdrops(&mut self) {
+    /// How far the frame is drawn past the window's edges, and whether its backdrops may blur a
+    /// level shallower.
+    pub(super) fn scene_backdrops(&self) -> (Size<DevicePixels>, bool) {
         let coarse = self
             .backdrops
             .coarse_until
             .is_some_and(|until| Instant::now() < until);
+        (self.backdrops.past_edges.overscan, coarse)
+    }
+
+    pub(super) fn set_scene_backdrops(&mut self) {
+        let (overscan, coarse) = self.scene_backdrops();
         let scene = &mut self.rendered_frame.scene;
-        scene.overscan = self.backdrops.past_edges.overscan;
+        scene.overscan = overscan;
         scene.coarse_backdrops = coarse;
     }
 
     /// A backdrop that reaches past an edge for the first time draws once more with the frame
-    /// grown to hold what lies there.
+    /// grown to hold what lies there, and one just kept within the edges with the frame cut to
+    /// them.
     pub(super) fn redraw_for_overscan(&mut self) {
         let needed = self.required_backdrop_overscan(&self.rendered_frame.scene);
-        if needed.width > self.backdrops.past_edges.overscan.width
-            || needed.height > self.backdrops.past_edges.overscan.height
+        let current = self.backdrops.past_edges.overscan;
+        if needed.width > current.width
+            || needed.height > current.height
+            || (self.backdrops.within_edges && current != needed)
         {
             self.dirty_window();
         }
@@ -612,7 +651,8 @@ impl Frame {
         for operation in operations {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive),
-                PaintOperation::AnimatedSprite(sprite, animation) => {
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = *animated;
                     self.insert_animated_sprite(sprite, animation)
                 }
                 PaintOperation::StartLayer | PaintOperation::FlatLayer(_) => self.push_layer(),
@@ -650,6 +690,73 @@ impl Frame {
 mod tests {
     use super::*;
     use crate::{Context, IntoElement, Render, TestAppContext, div, hsla};
+
+    #[crate::test]
+    fn coming_to_rest_with_the_full_blur_renders_no_cached_view(cx: &mut TestAppContext) {
+        const HOLD: Duration = Duration::from_millis(1);
+
+        struct Child {
+            renders: usize,
+        }
+
+        impl Render for Child {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.renders += 1;
+                div()
+            }
+        }
+
+        struct Root {
+            child: crate::Entity<Child>,
+        }
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.child
+                    .clone()
+                    .cached(crate::StyleRefinement::default().size(px(10.)))
+            }
+        }
+
+        let child = cx.new(|_| Child { renders: 0 });
+        let window = cx.add_window(|_, _| Root {
+            child: child.clone(),
+        });
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                window.rendered_frame.scene.coarse_backdrops
+            })
+            .unwrap()
+        };
+        window
+            .update(cx, |_, window, cx| {
+                window.backdrops.coarse_until = Some(Instant::now() + Duration::from_secs(60));
+                window.refresh();
+                cx.notify();
+            })
+            .unwrap();
+        assert!(draw(cx), "a moving page blurs coarsely");
+        let renders = child.read_with(cx, |child, _| child.renders);
+
+        window
+            .update(cx, |_, window, cx| {
+                window.backdrops.coarse_until = None;
+                window.coarsen_backdrops(HOLD, cx);
+            })
+            .unwrap();
+        std::thread::sleep(HOLD * 2);
+        cx.executor().advance_clock(HOLD);
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| {
+                assert!(window.backdrops.coarse_until.is_none());
+                assert!(window.invalidator.is_dirty(), "the window draws once more");
+            })
+            .unwrap();
+        assert!(!draw(cx), "a page at rest has the full blur");
+        assert_eq!(child.read_with(cx, |child, _| child.renders), renders);
+    }
 
     #[crate::test]
     fn layer_scale_does_not_change_layout_bounds(cx: &mut TestAppContext) {
@@ -760,6 +867,48 @@ mod tests {
             );
         })
         .unwrap();
+    }
+
+    #[crate::test]
+    fn test_backdrops_kept_within_the_edges_draw_nothing_past_them(cx: &mut TestAppContext) {
+        struct EdgeBlurView {
+            within: bool,
+        }
+
+        impl Render for EdgeBlurView {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                window.keep_backdrops_within_edges(self.within);
+                div().size_full().relative().child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(20.))
+                        .backdrop_blur(px(12.)),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, _| EdgeBlurView { within: false });
+        for (within, past) in [(false, true), (true, false), (false, true)] {
+            window
+                .update(cx, |view, _, cx| {
+                    view.within = within;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+                // The frame that sets it asks for the one that follows it.
+                if window.invalidator.is_dirty() {
+                    window.draw(cx).clear(cx);
+                }
+                assert_eq!(window.backdrops.overscan().height.0 > 0, past);
+                assert!(!window.invalidator.is_dirty());
+            })
+            .unwrap();
+        }
     }
 
     #[crate::test]

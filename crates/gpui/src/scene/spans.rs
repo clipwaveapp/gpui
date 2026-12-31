@@ -30,6 +30,11 @@ impl Spans {
         self.painted.clear();
     }
 
+    /// Whether neither this frame nor the last painted a span.
+    pub(super) fn is_empty(&self) -> bool {
+        self.open.is_empty() && self.painted.is_empty() && self.last.is_empty()
+    }
+
     pub(super) fn is_open(&self) -> bool {
         !self.open.is_empty()
     }
@@ -82,12 +87,13 @@ impl PaintSpan {
                 PaintOperation::Primitive(primitive) => {
                     PaintOperation::Primitive(primitive.clone().faded(fade))
                 }
-                PaintOperation::AnimatedSprite(sprite, animation) => {
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = &**animated;
                     let sprite = MonochromeSprite {
                         color: sprite.color.opacity(fade),
                         ..*sprite
                     };
-                    PaintOperation::AnimatedSprite(sprite, *animation)
+                    PaintOperation::AnimatedSprite(Box::new((sprite, *animation)))
                 }
                 PaintOperation::StartLayer | PaintOperation::StartFilter(_) => {
                     open.push(match operation {

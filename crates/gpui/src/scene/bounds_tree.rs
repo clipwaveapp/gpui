@@ -572,7 +572,12 @@ impl BoundsTree {
     /// and one that does not keeps the ordering it would have had without the layer, so a
     /// layer opened for a press does not lift the rest of the frame over what it was drawn on.
     pub(super) fn close(&mut self, footprint: Bounds<ScaledPixels>) -> u32 {
-        let highest = self.highest();
+        self.close_with_room(footprint, 0)
+    }
+
+    /// [`BoundsTree::close`] with `room` orderings left free at the top of the layer.
+    pub(super) fn close_with_room(&mut self, footprint: Bounds<ScaledPixels>, room: u32) -> u32 {
+        let highest = self.highest() + room;
         let end = self.layers.close(highest);
         // A layer clipped away lands nowhere, and a flat footprint would still meet whatever
         // straddles it.
@@ -582,6 +587,11 @@ impl BoundsTree {
             self.store(NodeBounds::from_bounds(&footprint), key);
         }
         end
+    }
+
+    /// The highest ordering given out.
+    pub(super) fn top(&self) -> u32 {
+        self.highest()
     }
 
     fn highest(&self) -> u32 {
@@ -862,6 +872,36 @@ impl BoundsTree {
         self.store(new_bounds, key);
 
         ordering
+    }
+
+    /// Inserts bounds that hold `depth` orderings of their own, as [`BoundsTree::insert`] does
+    /// for one, and returns the lowest. `max_kind` is drawn last in the highest of them, and
+    /// `max_shared_kind` is what the lowest may share the ordering of. `reach` is what backdrops
+    /// among them read, as in [`BoundsTree::insert_reaching`], and which of the orderings,
+    /// counted from 1, is the highest of a backdrop.
+    pub(super) fn insert_run(
+        &mut self,
+        new_bounds: Bounds<ScaledPixels>,
+        reach: Option<(Bounds<ScaledPixels>, u32)>,
+        depth: u32,
+        max_kind: PrimitiveKind,
+        max_shared_kind: PrimitiveKind,
+    ) -> u32 {
+        let new_bounds = NodeBounds::from_bounds(&new_bounds);
+        let covered = self.find_max_key(&new_bounds).map(|(key, _)| key);
+        let mut over = self.ordering_over(covered, max_shared_kind);
+        if let Some((reach, _)) = reach {
+            let reached = self
+                .find_max_key(&NodeBounds::from_bounds(&reach))
+                .map(|(key, _)| key);
+            over = over.max(self.ordering_over(reached, PrimitiveKind::Backdrop));
+        }
+        let lowest = self.layers.lifted_run(over, depth);
+        self.store(new_bounds, Key::new(lowest + depth - 1, max_kind));
+        if let Some((reach, highest)) = reach {
+            self.insert_read(reach, lowest + highest - 1);
+        }
+        lowest
     }
 
     /// Stores bounds under `key`, keeping the highest key and the scene's extent current.

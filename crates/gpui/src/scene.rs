@@ -4,7 +4,9 @@
 mod bounds_tree;
 mod effects;
 mod layer_ranges;
+pub(crate) mod run;
 pub(crate) mod shift;
+pub(crate) mod slots;
 mod spans;
 
 pub use effects::*;
@@ -14,6 +16,7 @@ use bounds_tree::BoundsTree;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::frame_cache::ListVisitor;
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, DevicePixels, Edges, Hsla, Path,
     PathCurve, PathTile, Pixels, Point, ScaledPixels, ShaderId, Size, TimedTransformation,
@@ -119,12 +122,59 @@ pub struct Scene {
     pub coarse_backdrops: bool,
     animations: Vec<SpriteAnimation>,
     spans: spans::Spans,
+    /// The parts of the scene that can be painted again on their own, in paint order.
+    slots: Vec<slots::Slot>,
+    /// Where such a part is painted before it goes in, kept for its buffers.
+    patch: Option<Box<Scene>>,
     /// Reusable scratch buffer for index-keyed sorting in [`Self::finish`].
     sort_keys: Vec<(u64, u32)>,
 }
 
 #[expect(missing_docs)]
 impl Scene {
+    /// Hands every list of primitives to `visitor`. The scene is taken apart field by field, so a
+    /// list added to it has to be named here.
+    pub(crate) fn each_list(&self, visitor: &mut impl ListVisitor) {
+        let Self {
+            layer_primitives: _,
+            primitive_bounds: _,
+            layer_stack: _,
+            layers: _,
+            native_view_paint_order: _,
+            shadows,
+            backdrops,
+            effects: _,
+            effect_stack: _,
+            quads,
+            shaders,
+            paths,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            surfaces,
+            native_views,
+            overscan: _,
+            coarse_backdrops: _,
+            animations: _,
+            spans: _,
+            slots: _,
+            patch: _,
+            sort_keys: _,
+        } = self;
+        visitor.list(shadows);
+        visitor.list(quads);
+        visitor.list(shaders);
+        visitor.list(paths);
+        visitor.list(underlines);
+        visitor.list(monochrome_sprites);
+        visitor.list(subpixel_sprites);
+        visitor.list(polychrome_sprites);
+        visitor.list(backdrops);
+        visitor.list(surfaces);
+        visitor.list(native_views);
+    }
+
     pub fn clear(&mut self) {
         self.layer_primitives.clear();
         self.native_view_paint_order.clear();
@@ -147,6 +197,7 @@ impl Scene {
         self.surfaces.clear();
         self.native_views.clear();
         self.animations.clear();
+        self.slots.clear();
         self.spans.begin_frame();
     }
 
@@ -340,7 +391,7 @@ impl Scene {
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..*shadow }),
             Primitive::Backdrop(backdrop) => self.backdrops.push(Backdrop { order, ..*backdrop }),
             Primitive::Quad(quad) => self.quads.push(Quad { order, ..*quad }),
-            Primitive::Shader(shader) => self.shaders.push(ShaderQuad { order, ..*shader }),
+            Primitive::Shader(shader) => self.shaders.push(ShaderQuad { order, ..**shader }),
             Primitive::Path(path) => {
                 let mut path = path.clone();
                 path.order = order;
@@ -382,8 +433,9 @@ impl Scene {
                     self.try_insert_primitive(Cow::Borrowed(primitive));
                     operations = rest;
                 }
-                PaintOperation::AnimatedSprite(sprite, animation) => {
-                    self.insert_animated_sprite(*sprite, *animation);
+                PaintOperation::AnimatedSprite(animated) => {
+                    let (sprite, animation) = **animated;
+                    self.insert_animated_sprite(sprite, animation);
                     operations = rest;
                 }
                 PaintOperation::FlatLayer(header) => {
@@ -454,7 +506,7 @@ impl Scene {
         animation.base_color = sprite.color;
         if self.try_insert_primitive(Cow::Owned(sprite.into())) {
             self.spans
-                .note(|| PaintOperation::AnimatedSprite(sprite, animation));
+                .note(|| PaintOperation::AnimatedSprite(Box::new((sprite, animation))));
             self.animations.push(animation);
         }
     }
@@ -678,7 +730,8 @@ pub(crate) struct FlatLayerHeader {
 #[derive(Clone)]
 pub(crate) enum PaintOperation<C = ()> {
     Primitive(Primitive),
-    AnimatedSprite(MonochromeSprite, SpriteAnimation),
+    /// Boxed, since it is rare and far larger than the rest.
+    AnimatedSprite(Box<(MonochromeSprite, SpriteAnimation)>),
     StartLayer,
     FlatLayer(FlatLayerHeader),
     EndLayer,
@@ -762,13 +815,13 @@ impl OpenLayer {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 #[expect(missing_docs)]
 pub enum Primitive {
     Shadow(Shadow),
     Backdrop(Backdrop),
     Quad(Quad),
-    Shader(ShaderQuad),
+    Shader(Box<ShaderQuad>),
     Path(PaintedPath),
     Underline(Underline),
     MonochromeSprite(MonochromeSprite),

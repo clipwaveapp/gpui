@@ -2461,7 +2461,6 @@ dependencies = [
  "dispatch2",
  "etagere",
  "gpui",
- "gpui_util",
  "image",
  "log",
  "objc2 0.6.5",
@@ -2472,6 +2471,7 @@ dependencies = [
  "objc2-metal 0.3.2",
  "objc2-quartz-core 0.3.2",
  "parking_lot 0.13.0",
+ "smallvec",
 ]
 
 [[package]]
